@@ -43,6 +43,12 @@
     ];
   }
 
+  var PILOT_ITEM_ID = "00000000-0000-4000-8000-000000000200";
+
+  function marketplaceUrls(base, documentedPath) {
+    return [base + "/api" + documentedPath, base + documentedPath];
+  }
+
   function setSignInLabel(label) {
     var button = document.getElementById("api-run-connect");
     if (button) button.textContent = label || "Sign in";
@@ -115,24 +121,43 @@
   }
 
   function postJson(url, payload) {
-    log("POST", url);
-    return fetch(url, {
-      method: "POST",
-      headers: {
-        Accept: "application/json",
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    }).then(function (res) {
-      return res.text().then(function (text) {
-        return {
-          ok: res.ok,
-          status: res.status,
-          url: url,
-          body: parseBody(text)
-        };
+    return requestJson("POST", [url], payload, false);
+  }
+
+  function requestJson(method, urls, payload, withAuth) {
+    var headers = { Accept: "application/json" };
+    if (payload !== undefined) headers["Content-Type"] = "application/json";
+    if (withAuth) {
+      var token = lastAuth && lastAuth.token;
+      if (!token) {
+        return Promise.reject(new Error("Sign in first"));
+      }
+      headers.Authorization = "Bearer " + token;
+    }
+
+    function attempt(remaining) {
+      var url = remaining[0];
+      log(method, url);
+      var opts = { method: method, headers: headers };
+      if (payload !== undefined) opts.body = JSON.stringify(payload);
+      return fetch(url, opts).then(function (res) {
+        return res.text().then(function (text) {
+          var result = {
+            ok: res.ok,
+            status: res.status,
+            url: url,
+            body: parseBody(text)
+          };
+          if (result.status === 404 && remaining.length > 1) {
+            log(method + " path 404; trying alternate", remaining[1]);
+            return attempt(remaining.slice(1));
+          }
+          return result;
+        });
       });
-    });
+    }
+
+    return attempt(urls);
   }
 
   function nonceStillValid(nonce, wallet) {
@@ -193,7 +218,7 @@
       }
       log("Health result", result.body);
       setPanel(summary, "API health ✓");
-      return result.body;
+      return fetchPurchaseSetup(summary);
     }).catch(function (err) {
       var message = err && err.message ? err.message : String(err);
       warn("Health request failed", message);
@@ -383,6 +408,122 @@
     setSignInLabel("Sign in");
   }
 
+  function summarizePurchaseSetup(configBody, exhBody) {
+    var mode = configBody && configBody.settlementMode ? configBody.settlementMode : "?";
+    var cluster = configBody && configBody.rpcCluster ? configBody.rpcCluster : "";
+    var list = exhBody && exhBody.exhibitions ? exhBody.exhibitions : [];
+    var lines = [
+      "settlementMode: " + mode + "  rpcCluster: " + cluster,
+      "prod exhibitions: " + list.length
+    ];
+    if (mode === "mock") {
+      lines.push("No real SOL will be spent (mock settlement).");
+    } else {
+      lines.push("Solana settlement needs a signed payment tx. Devnet signing is not wired yet.");
+    }
+    if (!list.length) {
+      lines.push("Prod catalog is empty. Add to cart / Purchase will fail until Werner seeds an open exhibition.");
+    }
+    return lines.join("\n");
+  }
+
+  function fetchPurchaseSetup(healthSummary) {
+    var base = getApiBase();
+    if (!base) return Promise.resolve();
+
+    return requestJson("GET", marketplaceUrls(base, "/api/purchase/config"), undefined, false)
+      .then(function (configResult) {
+        return requestJson("GET", marketplaceUrls(base, "/api/exhibitions"), undefined, false)
+          .then(function (exhResult) {
+            var setup = summarizePurchaseSetup(
+              configResult.ok ? configResult.body : { settlementMode: "error " + configResult.status },
+              exhResult.ok ? exhResult.body : { exhibitions: [] }
+            );
+            var prefix = healthSummary ? healthSummary + "\n\n" : "";
+            setPanel(prefix + setup);
+            log("Purchase setup", configResult.body, exhResult.body);
+            return {
+              config: configResult.body,
+              exhibitions: exhResult.body
+            };
+          });
+      })
+      .catch(function (err) {
+        warn("Purchase setup failed", err && err.message ? err.message : err);
+      });
+  }
+
+  function requireSignedIn() {
+    if (lastAuth && lastAuth.token) return true;
+    warn("Sign in before cart/purchase");
+    setPanel("Sign in first (Connect wallet → Sign in), then Add to cart / Purchase cart.");
+    return false;
+  }
+
+  function getCart() {
+    var base = getApiBase();
+    showPanel();
+    notifyPointerDown();
+    if (!requireSignedIn()) return Promise.resolve();
+    setPanel("GET cart …");
+    return requestJson("GET", marketplaceUrls(base, "/api/cart"), undefined, true)
+      .then(function (result) {
+        var summary = "HTTP " + result.status + " " + result.url + "\n" + prettyBody(result.body);
+        setPanel(summary);
+        if (!result.ok) warn("Get cart failed", result.status, result.body);
+        else log("Cart", result.body);
+        return result.body;
+      })
+      .catch(function (err) {
+        var message = err && err.message ? err.message : String(err);
+        warn("Get cart failed", message);
+        setPanel("Get cart failed: " + message);
+      });
+  }
+
+  function addToCart(itemId) {
+    var base = getApiBase();
+    var id = itemId || PILOT_ITEM_ID;
+    showPanel();
+    notifyPointerDown();
+    if (!requireSignedIn()) return Promise.resolve();
+    setPanel("POST cart/add itemId=" + id + " …");
+    return requestJson("POST", marketplaceUrls(base, "/api/cart/add"), { itemId: id }, true)
+      .then(function (result) {
+        var summary = "HTTP " + result.status + " " + result.url + "\n" + prettyBody(result.body);
+        setPanel(summary);
+        if (!result.ok) warn("Add to cart failed", result.status, result.body);
+        else log("Add to cart", result.body);
+        return result;
+      })
+      .catch(function (err) {
+        var message = err && err.message ? err.message : String(err);
+        warn("Add to cart failed", message);
+        setPanel("Add to cart failed: " + message);
+      });
+  }
+
+  function purchaseCart() {
+    var base = getApiBase();
+    showPanel();
+    notifyPointerDown();
+    if (!requireSignedIn()) return Promise.resolve();
+    setPanel("POST purchase/cart …");
+    return requestJson("POST", marketplaceUrls(base, "/api/purchase/cart"), {}, true)
+      .then(function (result) {
+        var summary = "HTTP " + result.status + " " + result.url + "\n" + prettyBody(result.body);
+        setPanel(summary);
+        if (!result.ok) warn("Purchase cart failed", result.status, result.body);
+        else log("Purchase cart", result.body);
+        return result;
+      })
+      .catch(function (err) {
+        var message = err && err.message ? err.message : String(err);
+        warn("Purchase cart failed", message);
+        setPanel("Purchase cart failed: " + message);
+      });
+  }
+
   function bindOverlay() {
     var root = document.getElementById("api-overlay");
     if (!root) return;
@@ -429,6 +570,42 @@
       });
     }
 
+    var configButton = document.getElementById("api-run-config");
+    if (configButton) {
+      configButton.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        fetchPurchaseSetup();
+      });
+    }
+
+    var cartGetButton = document.getElementById("api-run-cart-get");
+    if (cartGetButton) {
+      cartGetButton.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        getCart();
+      });
+    }
+
+    var cartAddButton = document.getElementById("api-run-cart");
+    if (cartAddButton) {
+      cartAddButton.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        addToCart();
+      });
+    }
+
+    var purchaseButton = document.getElementById("api-run-purchase");
+    if (purchaseButton) {
+      purchaseButton.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        purchaseCart();
+      });
+    }
+
     runHealthCheck();
   }
 
@@ -436,6 +613,10 @@
     runHealthCheck: runHealthCheck,
     fetchNonce: fetchNonce,
     connectWithWallet: connectWithWallet,
+    fetchPurchaseSetup: fetchPurchaseSetup,
+    getCart: getCart,
+    addToCart: addToCart,
+    purchaseCart: purchaseCart,
     clearAuth: clearAuth,
     getLastNonce: function () {
       return lastNonce;
