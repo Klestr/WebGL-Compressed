@@ -103,6 +103,12 @@
     return status === 404;
   }
 
+  function isMissingRoute(body) {
+    if (body && typeof body === "object") return false;
+    var text = typeof body === "string" ? body : "";
+    return /Cannot (GET|POST)/i.test(text) || /<!DOCTYPE|<html/i.test(text) || !text;
+  }
+
   function getJson(url) {
     log("GET", url);
     return fetch(url, {
@@ -148,7 +154,7 @@
             url: url,
             body: parseBody(text)
           };
-          if (result.status === 404 && remaining.length > 1) {
+          if (result.status === 404 && remaining.length > 1 && isMissingRoute(result.body)) {
             log(method + " path 404; trying alternate", remaining[1]);
             return attempt(remaining.slice(1));
           }
